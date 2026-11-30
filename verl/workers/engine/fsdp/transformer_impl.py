@@ -1313,6 +1313,28 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 model_inputs["cu_seqlens"] = model_cu_seqlens
                 model_inputs["cu_seqlens_cpu"] = model_cu_seqlens.cpu()
 
+            if os.environ.get("MY_ENV_DSV41_CHUNKED_LOGPROB", "0") == "1" and getattr(
+                self, "supports_chunked_logprob", False
+            ):
+                # [1119 6k colocate / 1124 TND] Same contract as the padded branch below,
+                # but for the packed (use_remove_padding) layout: the TND forward keeps the
+                # packed [1, total] token order, so the rolled labels are passed straight
+                # through and the head reduces the vocabulary chunk by chunk. The dense
+                # [1, total, vocab] fp32 logits (3.1 GiB at total=6347) never exist.
+                if use_fused_kernels:
+                    raise NotImplementedError(
+                        "use_fused_kernels cannot be combined with MY_ENV_DSV41_CHUNKED_LOGPROB=1"
+                    )
+                model_inputs["logprob_targets"] = output_args["input_ids_rmpad_rolled"].unsqueeze(0)
+                model_inputs["logprob_chunk_size"] = int(
+                    os.environ.get("MY_ENV_DSV41_CHUNKED_LOGPROB_SIZE", "512")
+                )
+                model_inputs["logprob_need_entropy"] = tu.get_non_tensor_data(
+                    data=micro_batch, key="calculate_entropy", default=False
+                )
+                model_inputs["logprob_temperature"] = None if temperature_is_one else temperature
+                output_args["chunked_logprob"] = True
+
         else:
             if pad_mode == DatasetPadMode.NO_PADDING:
                 input_ids = micro_batch["input_ids"]
@@ -1384,6 +1406,34 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     "position_ids": position_ids,
                 }
 
+                if os.environ.get("MY_ENV_DSV41_CHUNKED_LOGPROB", "0") == "1" and getattr(
+                    self, "supports_chunked_logprob", False
+                ):
+                    # [1119 6k colocate] Hand the rolled next-token labels to the DSV41 head
+                    # so it can emit per-token log-probs/entropy itself. This keeps the
+                    # dense [B, S, 129280] fp32 logits (3.1 GiB at S=6144) out of device
+                    # memory; see fsdp_turbo.memory.chunk_loss.chunked_logprob. Values are
+                    # the same as logprobs_from_logits over the full logits -- the
+                    # vocabulary reduction is unchanged, only the hidden-state GEMM is
+                    # split along S (and recomputed once in backward).
+                    calculate_entropy = tu.get_non_tensor_data(
+                        data=micro_batch, key="calculate_entropy", default=False
+                    )
+                    rolled_nested = torch.nested.nested_tensor_from_jagged(
+                        output_args["input_ids_rmpad_rolled"], micro_batch["input_ids"].offsets()
+                    )
+                    model_inputs["logprob_targets"] = torch.nested.to_padded_tensor(
+                        rolled_nested, padding=-100, output_size=(batch_size, max_seq_len)
+                    )
+                    model_inputs["logprob_chunk_size"] = int(
+                        os.environ.get("MY_ENV_DSV41_CHUNKED_LOGPROB_SIZE", "512")
+                    )
+                    model_inputs["logprob_need_entropy"] = calculate_entropy
+                    model_inputs["logprob_temperature"] = (
+                        None if temperature_is_one else output_args["temperature"]
+                    )
+                    output_args["chunked_logprob"] = True
+
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
@@ -1454,6 +1504,22 @@ class FSDPEngineWithLMHead(FSDPEngine):
                             v = getattr(aux_outputs, field_name).squeeze(0)
                             v = self._gather_and_unpad_packed(v, output_args["pad_size"])
                             model_output[field_name] = torch.nested.nested_tensor_from_jagged(v, cu_seqlens)
+            elif output_args.get("chunked_logprob", False):
+                # [1119 6k colocate / 1124 TND] The head already reduced the vocabulary:
+                # the packed per-token log-probs/entropies go through the same gather and
+                # re-pack as the dense branch. No full-logits tensor exists in this mode.
+                if calculate_sum_pi_squared:
+                    raise NotImplementedError(
+                        "calculate_sum_pi_squared is not supported with "
+                        "MY_ENV_DSV41_CHUNKED_LOGPROB=1"
+                    )
+                if distillation_use_topk or distillation_only:
+                    raise NotImplementedError(
+                        "top-K distillation needs dense logits; disable "
+                        "MY_ENV_DSV41_CHUNKED_LOGPROB"
+                    )
+                log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
+                entropy_rmpad = output.entropy.squeeze(0) if calculate_entropy else None  # (total_nnz,)
             else:
                 logits_rmpad = output.logits.squeeze(0)  # (total_nnz, vocab_size)
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
@@ -1549,6 +1615,37 @@ class FSDPEngineWithLMHead(FSDPEngine):
                 else:
                     raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
+            elif output_args.get("chunked_logprob", False):
+                # [1119 6k colocate] The head already reduced the vocabulary: pack the
+                # per-token log-probs/entropies exactly the way the dense branch packs
+                # the logits. No full-logits tensor exists in this mode.
+                if calculate_sum_pi_squared:
+                    raise NotImplementedError(
+                        "calculate_sum_pi_squared is not supported with "
+                        "MY_ENV_DSV41_CHUNKED_LOGPROB=1"
+                    )
+                if distillation_use_topk or distillation_only:
+                    raise NotImplementedError(
+                        "top-K distillation needs dense logits; disable "
+                        "MY_ENV_DSV41_CHUNKED_LOGPROB"
+                    )
+                cu_seqlens = input_ids.offsets()
+                seq_lengths = cu_seqlens.diff()
+                starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
+
+                lp = torch.nested.narrow(
+                    output.log_probs, 1, starts, seq_lengths, layout=torch.jagged
+                )
+                log_probs = torch.nested.nested_tensor_from_jagged(
+                    torch.cat([t for t in lp.unbind()]), cu_seqlens
+                )
+                if calculate_entropy:
+                    ent = torch.nested.narrow(
+                        output.entropy, 1, starts, seq_lengths, layout=torch.jagged
+                    )
+                    entropy = torch.nested.nested_tensor_from_jagged(
+                        torch.cat([t for t in ent.unbind()]), cu_seqlens
+                    )
             else:
                 logits = output.logits  # (bsz, response_length, vocab_size)
                 temperature = output_args["temperature"]  # (bsz,)

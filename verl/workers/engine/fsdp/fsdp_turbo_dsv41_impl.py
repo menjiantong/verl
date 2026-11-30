@@ -1118,6 +1118,11 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
     # Fused expert parameters, packed over the global expert dimension.
     _FUSED_EXPERT_SUFFIXES = (".ffn.experts.gate_up_proj", ".ffn.experts.down_proj")
 
+    # [1119 6k colocate] The DSV41 head can return per-token log-probs/entropy directly
+    # (chunked over the sequence dimension) instead of the dense [B, S, vocab] fp32
+    # logits. transformer_impl then hands it the rolled labels and skips the logits.
+    supports_chunked_logprob = True
+
     def eval_mode(self, **kwargs):
         # [1102 CP] 仅在显式开启时覆盖 eval 标志；默认关闭，行为与改动前一致。
         # 该开关只影响 compute_log_prob 的前向走训练路径，CP=1 时不需要打开。

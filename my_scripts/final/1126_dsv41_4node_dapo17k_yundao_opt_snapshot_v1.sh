@@ -85,7 +85,7 @@ export PYTHONPATH=/efs_rl/m00899630/workspace/dsv41-verl-refactor/vllm:/efs_rl/m
 export MAX_PROMPT_LEN=2048 MAX_RESPONSE_LEN=6144
 export MY_ENV_DSV41_GRAPH_MODE=1
 export MY_ENV_DSV41_KV_CACHE_BYTES=${MY_ENV_DSV41_KV_CACHE_BYTES:-1073741824}
-export MY_ENV_DSV41_CUDAGRAPH_CAPTURE_SIZES="[1,2,4,8,16,24,32]"
+export MY_ENV_DSV41_CUDAGRAPH_CAPTURE_SIZES=${MY_ENV_DSV41_CUDAGRAPH_CAPTURE_SIZES:-[1,2,4,8,16,24,32]}
 
 # ---- 4 机拓扑（64 die）；CP=1 是 TND 的硬约束（见头注 3） ----
 export NDEVICES_PER_NODE=16
@@ -220,13 +220,6 @@ for _a in "$@"; do
         *kv_allgather_parallel_size=1) ;;
         *) echo "ERROR: TND requires kv_allgather_parallel_size=1 (got $_a)" >&2; exit 1 ;;
       esac ;;
-    # 5) CP=1 ⇒ DP=64，每 rank 只有 1 条样本：任何 per-gpu micro batch > 1 都会在
-    #    engine/utils.py:125 断言（v1 的 ref mb=2 即此）。三分支都必须为 1。
-    *log_prob_micro_batch_size_per_gpu=*|*ppo_micro_batch_size_per_gpu=*)
-      case "$_a" in
-        *micro_batch_size_per_gpu=1) ;;
-        *) echo "ERROR: CP=1 gives 1 sample/rank; micro batch size must be 1 (got $_a)" >&2; exit 1 ;;
-      esac ;;
   esac
 done
 
@@ -336,15 +329,4 @@ exec bash examples/grpo_trainer/run_deepseek_v41_top64_grpo_fsdp_turbo_npu.sh \
   trainer.v1.trainer_mode=colocate_async \
   trainer.v1.colocate_async.num_warmup_batches=1 \
   actor_rollout_ref.rollout.disable_log_stats=False \
-  global_profiler.tool=torch_memory \
-  'global_profiler.steps=[1]' \
-  global_profiler.profile_continuous_steps=False \
-  global_profiler.save_path="${SNAPSHOT_SAVE}" \
-  +global_profiler.all_ranks=True \
-  global_profiler.global_tool_config.torch_memory.trace_alloc_max_entries=${TRACE_ENTRIES} \
-  global_profiler.global_tool_config.torch_memory.stack_depth=32 \
-  global_profiler.global_tool_config.torch_memory.memory_snapshot_num_steps=1 \
-  actor_rollout_ref.actor.profiler.tool=torch_memory \
-  actor_rollout_ref.actor.profiler.enable=True \
-  actor_rollout_ref.actor.profiler.all_ranks=True \
   "$@"
