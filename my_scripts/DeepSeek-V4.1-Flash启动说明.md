@@ -347,3 +347,29 @@ cd ..
 bash verl/my_scripts/final/1126_dsv41_4node_dapo17k_yundao_opt_snapshot_v1.sh
 
 ```
+
+
+### 6.4 4机TND + use fused swiglu （优化显存 chunk logits + swap mhc）
+
+mHC 序列分块 + chunk moe +  全层重计算 
+
+```
+cd FSDPTurbo
+git reset --hard cf30b14dc52c6bc7f30cc7d883fe4e6dccac23e1
+cd ..
+
+cd vllm-ascend/
+git reset --hard 16c3159dd375721a94d293d5ef8c82302daad8f3
+cd ..
+
+cd vllm
+git reset --hard fd46ca5adaee11331a4c2f1b74483fef491f03cf
+cd ..
+
+cd verl 
+git reset --hard 2de2066d74b892335e68410a669f64d28a1a2c6f
+cd ..
+
+bash verl/my_scripts/final/1128_1126_dsv41_4node_dapo17k_yundao_engrambuf_bs64.sh
+
+```
