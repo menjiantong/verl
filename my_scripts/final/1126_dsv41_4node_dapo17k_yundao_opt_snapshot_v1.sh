@@ -329,4 +329,16 @@ exec bash examples/grpo_trainer/run_deepseek_v41_top64_grpo_fsdp_turbo_npu.sh \
   trainer.v1.trainer_mode=colocate_async \
   trainer.v1.colocate_async.num_warmup_batches=1 \
   actor_rollout_ref.rollout.disable_log_stats=False \
+  global_profiler.tool=torch_memory \
+  'global_profiler.steps=[1]' \
+  global_profiler.profile_continuous_steps=False \
+  global_profiler.save_path="${SNAPSHOT_SAVE}" \
+  +global_profiler.all_ranks=True \
+  global_profiler.global_tool_config.torch_memory.trace_alloc_max_entries=${TRACE_ENTRIES} \
+  global_profiler.global_tool_config.torch_memory.stack_depth=32 \
+  global_profiler.global_tool_config.torch_memory.memory_snapshot_num_steps=1 \
+  actor_rollout_ref.actor.profiler.tool=torch_memory \
+  actor_rollout_ref.actor.profiler.enable=True \
+  actor_rollout_ref.actor.profiler.all_ranks=True \
+  ++actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.reduce_dtype=bf16 \
   "$@"
