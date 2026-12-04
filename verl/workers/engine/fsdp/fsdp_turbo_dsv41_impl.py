@@ -1247,6 +1247,45 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         model_inputs, output_args = super().prepare_model_inputs(micro_batch)
         if tnd_layout == "TND":
             _tnd_convert_packed_inputs(model_inputs, micro_batch)
+            # [1202 TND-CP] With KV-AllGather CP the FSDP wrapper installed a packed-TND
+            # runtime (kv_allgather_context_parallelize_modules -> install_tnd_context_parallel).
+            # Cut the packed stream into this rank's segment; labels stay complete for
+            # tnd.loss, and the rolled next-token targets get the same cut so the head only
+            # sees local rows (its output is re-gathered in adapter.forward). Without a
+            # runtime (CP=1) the batch passes through unchanged.
+            from fsdp_turbo.distributed.context_parallel.kv_allgather.tnd import _runtime_of
+
+            _tnd_runtime = _runtime_of(self.module)
+            if _tnd_runtime is not None:
+                # [1202 TND-CP] tnd_enabled installs this runtime even at one KV rank, so a
+                # CP=1 arm splits into a single identity segment (same values, CPAttention
+                # path). Only real context parallelism puts the model on local rows.
+                _tnd_world = dist.get_world_size(_tnd_runtime.group)
+                if _tnd_world > 1:
+                    # The dense (full-logits) head would emit local logits only; verl re-packs
+                    # outputs with the global cu_seqlens, so split CP needs the chunked head.
+                    if os.environ.get("MY_ENV_DSV41_CHUNKED_LOGPROB", "0") != "1":
+                        raise NotImplementedError(
+                            "[1202 TND-CP] packed-TND CP requires MY_ENV_DSV41_CHUNKED_LOGPROB=1."
+                        )
+                    _images = model_inputs.get("images")
+                    if _images is not None and any(len(_sample or ()) for _sample in _images):
+                        raise NotImplementedError(
+                            "[1202 TND-CP] packed-TND CP does not support image inputs yet."
+                        )
+                model_inputs = _tnd_runtime.split_batch(model_inputs)
+                _plan = _tnd_runtime.plan
+                _keep = slice(_plan.local_start, _plan.local_end)
+                if model_inputs.get("logprob_targets") is not None:
+                    model_inputs["logprob_targets"] = model_inputs["logprob_targets"][..., _keep]
+                if os.environ.get("MY_ENV_DSV41_RL_TND_DEBUG") == "1":
+                    _targets = model_inputs.get("logprob_targets")
+                    print(
+                        f"[1202 TND-CP] world={_tnd_world} tokens={int(model_inputs['input_ids'].shape[-1])}/"
+                        f"{_plan.cu_ends[-1]} cuts={list(_plan.cuts)} "
+                        f"targets={int(_targets.shape[-1]) if _targets is not None else 'none'}",
+                        flush=True,
+                    )
             return model_inputs, output_args
         model_inputs.pop("position_ids", None)
         if model_inputs.get("cu_seqlens") is not None:
@@ -1307,6 +1346,22 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         ops_override = os.environ.get("MY_ENV_DSV41_OPS_BACKEND")
         if ops_override:
             ops_backend.update(json.loads(ops_override))
+        # [1202 TND-CP wiring] packed-TND 需要 CPAttention 子类：模型必须带 context_parallel=True 构建。
+        # 根因（v3b 2026-12-02 崩溃，layers.py:553 'x, cp_state = x'）：TND 下 install 设置了
+        # model.cp_runtime ⇒ model.py 每层传 cp_state，而本调用从未把 context_parallel 传给
+        # build_deepseek_v41_model ⇒ 层内是基类 Attention（只处理 cp_group，忽略 cp_state），
+        # 返回裸张量 ⇒ Block 解包 ValueError。upstream TND 示例用 context_parallel=True 建模型。
+        _tnd_layout = str(getattr(self.fsdp_turbo_config.data, 'sfa_layout', None) or '').upper()
+        _kv_cp_size = int(getattr(self.fsdp_turbo_config.distributed, 'kv_allgather_parallel_size', 1) or 1)
+        # [1202 TND-CP] fsdp_turbo.py:141 installs the packed-TND runtime whenever
+        # sfa_layout == 'TND' (even at one KV rank), and the runtime needs CPAttention
+        # layers; build them for every TND arm. CP>1 is unchanged, CP=1 becomes the
+        # identity-split control arm instead of crashing at the first forward.
+        _context_parallel = _tnd_layout == 'TND'
+        _log_rank0(
+            'build model context_parallel=%s (sfa_layout=%s kv_allgather=%d)',
+            _context_parallel, _tnd_layout or '<unset>', _kv_cp_size,
+        )
         training_model = build_deepseek_v41_model(
             tokenizer=self.model_config.tokenizer,
             # [1030 rebase] 新 FSDPTurbo 的 host-offload engram 表默认在 meta 上构造，
@@ -1329,6 +1384,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             use_triton_inplace_rope=os.environ.get("MY_ENV_TRAIN_TRITON_INPLACE_ROPE", "0") == "1",
             use_fused_lightning_indexer=os.environ.get("MY_ENV_TRAIN_FUSED_LIGHTNING_INDEXER", "0") == "1",
             ops=ops_backend,
+            context_parallel=_context_parallel,
             # [1120 rebase engine] experts_meta_init 形参在 upstream main 已移除；
             # 分片参数改由 _build_fsdp_module 在 FSDPTurbo 之后 initialize 物化。
             config_path=_config_path_from_model_path(self._dsv41_model_path()),
