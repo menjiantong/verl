@@ -402,3 +402,28 @@ bash verl/my_scripts/final/dsv41-4node-bs64-dyn8192-moechunk8-e3-1203.sh
 ```
 分别是：cp=4, max_token_len_per_gpu=12k的脚本，和cp=1, max_token_len_per_gpu=8k, chunk moe=8的脚本
 
+## 8. 融合算子验证
+
+```
+cd FSDPTurbo
+git reset --hard d866a9c46e7f0623682efdee5aa59300e31643e2
+cd ..
+
+cd vllm-ascend/
+git reset --hard 16c3159dd375721a94d293d5ef8c82302daad8f3
+cd ..
+
+cd vllm
+git reset --hard fd46ca5adaee11331a4c2f1b74483fef491f03cf
+cd ..
+
+cd verl 
+git reset --hard 8e6cab1b74c903552f55312e2cee34b983b29958
+cd ..
+
+
+bash verl/my_scripts/final/dsv41-4node-bs64-dyn8192-moechunk8-e3-premix-comp-r8lr100-1204.sh # cp=1
+bash verl/my_scripts/final/fused_ops_cp4/dsv41-4node-bs64-cp4-fullfused-e1-100step-1206.sh # cp=4基线
+bash verl/my_scripts/final/fused_ops_cp4/dsv41-4node-bs64-cp4-fullfused-refdyn-swapon-e6-100step-1206.sh # 验证actor stash
+bash verl/my_scripts/final/fused_ops_cp4/dsv41-4node-bs64-cp4-fullfused-refdyn24576-e3b-100step-1206.sh # ref max token 24k
+```
