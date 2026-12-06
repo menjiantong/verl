@@ -349,7 +349,7 @@ bash verl/my_scripts/final/1126_dsv41_4node_dapo17k_yundao_opt_snapshot_v1.sh
 ```
 
 
-### 6.4 4机TND + use fused swiglu （优化显存 chunk logits + swap mhc）
+### 6.5 4机TND + use fused swiglu （优化显存 chunk logits + actor stash）
 
 mHC 序列分块 + chunk moe +  全层重计算 
 
@@ -373,3 +373,32 @@ cd ..
 bash verl/my_scripts/final/1128_1126_dsv41_4node_dapo17k_yundao_engrambuf_bs64.sh
 
 ```
+
+
+## 7.dynamic bs 和 cp 验证
+
+通过dynamic bs来提升序列的并发，通过cp来降低显存。
+
+```
+cd FSDPTurbo
+git reset --hard cf30b14dc52c6bc7f30cc7d883fe4e6dccac23e1
+cd ..
+
+cd vllm-ascend/
+git reset --hard 16c3159dd375721a94d293d5ef8c82302daad8f3
+cd ..
+
+cd vllm
+git reset --hard fd46ca5adaee11331a4c2f1b74483fef491f03cf
+cd ..
+
+cd verl 
+git reset --hard eca7e63ace21e517710f2ba8ff44c8681a40c240
+cd ..
+
+
+bash verl/my_scripts/final/dsv41-4node-bs64-cp4-dyn12288-e2-bs64align-r6e-1204.sh 
+bash verl/my_scripts/final/dsv41-4node-bs64-dyn8192-moechunk8-e3-1203.sh
+```
+分别是：cp=4, max_token_len_per_gpu=12k的脚本，和cp=1, max_token_len_per_gpu=8k, chunk moe=8的脚本
+
