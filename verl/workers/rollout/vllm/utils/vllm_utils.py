@@ -326,6 +326,20 @@ class vLLMColocateWorkerExtension:
                 restore_moe_expert_maps(model)
 
         reload_context = nullcontext()
+        packed = None
+        if os.environ.get("VERL_DSV41_TP1") == "1":
+            config = self.model_runner.vllm_config
+            if (
+                peft_config
+                or use_shm
+                or not is_npu_available
+                or config.speculative_config
+                or is_quantized_model(config)
+            ):
+                raise ValueError("TP1 requires full-weight BF16 NPU IPC without speculative decoding")
+            from .dsv41_tp1 import PackedExpertReload
+
+            packed = PackedExpertReload(self.model_runner.model)
         if peft_config and base_sync_done:
             # Remove the old LoRA before the new one arrives (applied after is_last below).
             self.remove_lora(VLLM_LORA_INT_ID)
@@ -339,7 +353,8 @@ class vLLMColocateWorkerExtension:
         elif not is_quantized_model(self.model_runner.vllm_config):
             for model in self._iter_all_models():
                 patch_vllm_moe_model_weight_loader(model)
-            reload_context = ascend_moe_reload(self._iter_all_models())
+            if packed is None:
+                reload_context = ascend_moe_reload(self._iter_all_models())
 
         # =========================== step 2: receive weights and update ===========================
         receiver = BucketedWeightReceiver(
@@ -392,6 +407,10 @@ class vLLMColocateWorkerExtension:
                 and any(is_engram_table_param(name) for name, _ in weights)
             ):
                 received_engram_from_ipc = True
+            if packed is not None:
+                weights = packed.consume(weights)
+                if not weights:
+                    return
             self._update_weights(
                 weights,
                 peft_config=peft_config,
@@ -426,7 +445,10 @@ class vLLMColocateWorkerExtension:
                 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 
                 for model, model_config in self._iter_all_models_with_config():
-                    process_weights_after_loading(model, model_config, self.device)
+                    if packed is not None and model is self.model_runner.model:
+                        packed.finish(process_weights_after_loading, model_config, self.device)
+                    else:
+                        process_weights_after_loading(model, model_config, self.device)
             else:
                 # vLLM reruns post-load processing once, after the last bucket
                 from vllm.model_executor.model_loader.reload import finish_reload

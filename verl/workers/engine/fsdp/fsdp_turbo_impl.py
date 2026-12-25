@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from inspect import signature
 
 import torch
 
+from verl.utils.distributed.device import get_device_name, get_torch_device
 from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
@@ -151,6 +153,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
             scaler.unscale_(self.optimizer)
 
         from fsdp_turbo.training.clip_grads import clip_grad_norm
+
+        # Release unused backward workspaces before CANN loads the norm kernels.
+        if os.getenv("VERL_DSV41_TP1") == "1" and get_device_name() == "npu":
+            get_torch_device().synchronize()
+            get_torch_device().empty_cache()
 
         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)

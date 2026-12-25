@@ -147,7 +147,7 @@ class LLMServerClient:
             priority_kwargs = (
                 {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
             )
-            output: TokenOutput = await server.generate.remote(
+            params = dict(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
@@ -158,6 +158,21 @@ class LLMServerClient:
                 session_id=request_id,
                 **kwargs,
             )
+            if (
+                os.getenv("DSV41_CHECKED_OUTPUT") == "1"
+                and self.config.actor_rollout_ref.rollout.name == "vllm"
+                and not image_data
+                and not video_data
+                and not audio_data
+            ):
+                from verl.workers.rollout.dsv41_checked_generation import checked_generate
+
+                output = await checked_generate(server, params)
+                if not getattr(self, "_dsv41_checked_generate_seen", False):
+                    self._dsv41_checked_generate_seen = True
+                    print("DSV41_GENERATE_RPC_CHECKED request and response validated", flush=True)
+            else:
+                output = await server.generate.remote(**params)
             global_steps = output.extra_fields.get("global_steps")
             output.extra_fields.setdefault("min_global_steps", global_steps)
             output.extra_fields.setdefault("max_global_steps", global_steps)

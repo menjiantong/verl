@@ -631,12 +631,24 @@ class PPOTrainer(ABC):
         # 3. balance batch across data parallel groups
         batch = self._balance_batch(batch, metrics=metrics)
 
-        # 4. compute old_log_prob
+        # Keep the FP32 actor's routed experts staged until the frozen Ref has finished.
+        ref_first = os.getenv("VERL_DSV41_REF_FIRST") == "1"
+        if ref_first:
+            if (
+                self.trainer_mode not in ("sync", "colocate_async")
+                or not self.use_reference_policy
+                or self.ref_in_actor
+            ):
+                raise RuntimeError("Ref-first requires colocated training with standalone Ref")
+            print(f"DSV41_REF_FIRST step={self.global_steps} ref begins", flush=True)
+            with marked_timer("ref", timing_raw, color="olive"):
+                batch = self._compute_ref_log_prob(batch, metrics=metrics)
+            print(f"DSV41_REF_FIRST step={self.global_steps} old policy begins", flush=True)
+
         with marked_timer("old_log_prob", timing_raw, color="blue"):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
-        # 5. [OPTIONAL] compute ref_log_prob
-        if self.use_reference_policy:
+        if self.use_reference_policy and not ref_first:
             with marked_timer("ref", timing_raw, color="olive"):
                 batch = self._compute_ref_log_prob(batch, metrics=metrics)
 
@@ -1653,6 +1665,16 @@ class PPOTrainer(ABC):
 
         return batch
 
+    @staticmethod
+    def _ref_digest(log_probs):
+        """Check both ragged boundaries and values across the Old-policy write."""
+        import hashlib
+
+        h = hashlib.sha256()
+        for part in (log_probs.offsets().to(torch.int64), log_probs.values()):
+            h.update(part.detach().contiguous().view(torch.uint8).cpu().numpy())
+        return h.hexdigest()
+
     def _compute_ref_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the reference log prob of the batch."""
         # 1. compute log probs
@@ -1675,6 +1697,8 @@ class PPOTrainer(ABC):
             keys=batch.keys, partition_id=batch.partition_id, select_fields=["log_probs", "response_mask"]
         )
         data["ref_log_prob"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
+        if os.getenv("VERL_DSV41_REF_FIRST") == "1":
+            self._dsv41_ref_digest = self._ref_digest(data["ref_log_prob"])
         tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data.select("ref_log_prob"))
 
         return batch
@@ -1708,6 +1732,10 @@ class PPOTrainer(ABC):
             fields.append("values")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
+        if os.getenv("VERL_DSV41_REF_FIRST") == "1":
+            if self._ref_digest(data["ref_log_prob"]) != self._dsv41_ref_digest:
+                raise RuntimeError("Ref log probabilities changed between Ref and advantage computation")
+            print(f"DSV41_REF_PRESERVED step={self.global_steps}", flush=True)
         response_mask = data["response_mask"]
         data = DataProto(batch=data.to_padded_tensor())
         data.batch["token_level_scores"] = data.batch["rm_scores"]
@@ -1888,6 +1916,12 @@ class PPOTrainer(ABC):
         prompt_length = data["prompts"].offsets().diff()
         response_length = data["responses"].offsets().diff()
         global_token_num = (prompt_length + response_length).tolist()
+        if os.getenv("VERL_DSV41_TP1") == "1":
+            from verl.trainer.ppo.v1.dsv41_counts import dsv41_batch_metrics
+
+            metrics.update(
+                dsv41_batch_metrics(batch, prompt_length, response_length, self.config.actor_rollout_ref.rollout.n)
+            )
         min_global_steps = np.array([tag["min_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
         max_global_steps = np.array([tag["max_global_steps"] for tag in batch.tags], dtype=int)[non_padding_mask]
 

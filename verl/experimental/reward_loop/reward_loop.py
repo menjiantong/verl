@@ -142,6 +142,11 @@ class RewardLoopWorker:
         outputs = await asyncio.gather(*tasks)
         return outputs
 
+    async def compute_score_checked(self, data: DataProto, expected: bytes):
+        from verl.experimental.dsv41_reward_integrity import receive_checked
+
+        return await receive_checked(self.compute_score, data, expected)
+
     async def compute_score(self, data: DataProto) -> dict:
         if self.config.reward.custom_reward_function.path is not None:
             # directly use user-customized reward function

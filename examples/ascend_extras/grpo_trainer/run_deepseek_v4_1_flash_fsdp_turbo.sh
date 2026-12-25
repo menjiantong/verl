@@ -57,7 +57,21 @@
 # default one, also inject GLOO_SOCKET_IFNAME / HCCL_SOCKET_IFNAME /
 # HCCL_IF_IP.
 
-set -xeuo pipefail
+set -euo pipefail
+# Validation and execution consume exactly the same resolved argument list.
+driver=(python3 -m verl.trainer.main_ppo)
+if [[ ${1:-} == --tp1-check || ${1:-} == --tp1-run ]]; then
+    if [[ $1 == --tp1-check ]]; then
+        export RAY_ADDRESS=offline TORCH_DEVICE_BACKEND_AUTOLOAD=0
+    elif [[ -z ${RAY_ADDRESS:-} || ${RAY_ADDRESS} == local || ${RAY_ADDRESS} == offline ]]; then
+        echo "TP1 run requires a ready Ray cluster" >&2
+        exit 2
+    fi
+    driver=(python3 "$(dirname -- "$0")/validate_dsv41_tp1.py" "${1#--tp1-}")
+    shift
+else
+    set -x
+fi
 
 ########################### user-adjustable ###########################
 PROJECT_NAME=${PROJECT_NAME:-GRPO-DeepSeekV41}
@@ -68,20 +82,25 @@ TRAIN_FILE=${TRAIN_FILE:-/datasets/dapo-math-17k.parquet}
 TEST_FILE=${TEST_FILE:-/datasets/dapo-math-17k.parquet}
 CKPTS_DIR=${CKPTS_DIR:-${PWD}/ckpts/${PROJECT_NAME}/${EXPERIMENT_NAME}}
 
-# 4 nodes x 16 chips = 64 trainer ranks (FSDP 64 / TP 1 / EP 64), 64 rollout
-# ranks (TP 8 x DP 8, EP 64) and a 4-way KV-AllGather context-parallel group.
+# One logical rollout replica by default. Keep the original TP8 / CP4 defaults
+# here. The TP1 recipe supplies its own TP1 / CP1 settings.
 NNODES=${NNODES:-4}
 NDEVICES_PER_NODE=${NDEVICES_PER_NODE:-16}
-FSDP_SIZE=${FSDP_SIZE:-64}
 TP_SIZE=${TP_SIZE:-1}
-EP_SIZE=${EP_SIZE:-64}
 EFSDP_SIZE=${EFSDP_SIZE:-1}
 GEN_TP=${GEN_TP:-8}
-# One logical rollout engine over all 64 chips: TP 8 x DP 8, EP 64. Expert
-# parallelism spans TP x DP, so each rank holds 384/64 experts; a smaller EP
-# would multiply the per-die expert weights 8x and no longer fit in HBM.
-GEN_DP=${GEN_DP:-8}
-GEN_EP=${GEN_EP:-64}
+for size in "$NNODES" "$NDEVICES_PER_NODE" "$GEN_TP" "$TP_SIZE" "$EFSDP_SIZE"; do
+    [[ $size =~ ^[1-9][0-9]{0,6}$ ]] || { echo "Invalid parallel size $size" >&2; exit 2; }
+done
+trainer_ranks=$((NNODES * NDEVICES_PER_NODE))
+if ((trainer_ranks % GEN_TP || trainer_ranks % TP_SIZE || trainer_ranks % EFSDP_SIZE)); then
+    echo "TP, rollout TP and expert FSDP must divide the trainer world size" >&2
+    exit 2
+fi
+FSDP_SIZE=${FSDP_SIZE:-$((trainer_ranks / TP_SIZE))}
+EP_SIZE=${EP_SIZE:-$((trainer_ranks / EFSDP_SIZE))}
+GEN_DP=${GEN_DP:-$((trainer_ranks / GEN_TP))}
+GEN_EP=${GEN_EP:-$((GEN_TP * GEN_DP))}
 CP_SIZE=${CP_SIZE:-4}
 
 TRAIN_BSZ=${TRAIN_BSZ:-64}
@@ -134,7 +153,7 @@ export HCCL_ASYNC_ERROR_HANDLING=0
 # picks disjoint ports per process, so the colocated rollout engine and the
 # training CP group do not collide with EI0020), and it suppresses that
 # default whenever the launcher already exports the variable.
-export HCCL_BUFFSIZE=1024
+export HCCL_BUFFSIZE=${HCCL_BUFFSIZE:-1024}
 export ASCEND_CONNECT_TIMEOUT=10000
 export ASCEND_TRANSFER_TIMEOUT=10000
 # torch_npu reports no device capability by default; dynamo's TMA probe compares
@@ -178,7 +197,7 @@ fi
 # Ray: keep the object store small (the Engram tables and the host-swapped
 # optimizer moments own the host memory) and disable dashboard/usage stats.
 export RAY_PORT RAY_OBJ_STORE_BYTES
-export RAY_AUTH_MODE=disabled
+export RAY_AUTH_MODE=${RAY_AUTH_MODE:-disabled}
 export RAY_memory_usage_threshold=0.99
 export RAY_memory_monitor_refresh_ms=1000
 
@@ -485,7 +504,7 @@ if [[ "${NNODES}" -gt 1 ]] && [[ -z "${RAY_ADDRESS:-}" || "${RAY_ADDRESS}" == "l
 fi
 
 ########################### launch ###########################
-PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
+PYTHONUNBUFFERED=1 "${driver[@]}" \
     "${DATA[@]}" \
     "${MODEL[@]}" \
     "${ACTOR[@]}" \

@@ -278,6 +278,9 @@ class Worker(WorkerHelper):
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
             local_rank = ray.get_runtime_context().get_accelerator_ids()[get_resource_name()][0]
+            visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+            if visible and os.environ.get("VERL_DSV41_GC_RUN_DIR") and get_resource_name() == "NPU":
+                local_rank = str(visible.split(",").index(str(local_rank)))
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 

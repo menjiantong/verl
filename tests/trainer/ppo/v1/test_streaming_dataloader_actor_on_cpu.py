@@ -199,6 +199,60 @@ def _refill_policy_stub(*, watermark_batches=2, max_outstanding_batches=4, thres
     return actor
 
 
+@pytest.mark.parametrize("kind", [streaming_module._RequestKind.SAMPLE, streaming_module._RequestKind.WAIT])
+@pytest.mark.parametrize(
+    ("outstanding", "live", "expected"),
+    [(0, 0, 512), (512, 3713, 0), (512, 3712, 48), (560, 0, 0), (48, 0, 464)],
+)
+def test_colocated_carry_counts_completed_groups(kind, outstanding, live, expected):
+    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=1)
+    actor.config.trainer.v1.colocate_async.carry_groups = 48
+    actor.config.data.train_batch_size = 512
+    actor.config.actor_rollout_ref.rollout.n = 8
+    actor._init_refill_policy()
+    actor.global_steps = 1
+    actor._pending_sample = None
+    assert actor._refill_to_watermark() == 0
+    actor._pending_sample = streaming_module._SampleRequest(
+        kind=kind,
+        global_steps=1,
+        partition_id="train",
+        future=None,
+        batch_size=512 if kind is streaming_module._RequestKind.SAMPLE else 0,
+        target_count=512 if kind is streaming_module._RequestKind.WAIT else 0,
+    )
+    requested = []
+    _stub_methods(
+        actor,
+        outstanding_group_count=lambda *_: outstanding,
+        unfinished_session_count=lambda *_: live,
+        _refill_exact=lambda count: requested.append(count) or count,
+    )
+    assert actor._refill_to_watermark() == expected
+    assert requested == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize("carry", [-1, 9, True, 1.5])
+def test_colocated_carry_validates_group_count(carry):
+    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=1)
+    actor.config.trainer.v1.colocate_async.carry_groups = carry
+    with pytest.raises(ValueError, match="carry_groups"):
+        actor._init_refill_policy()
+
+
+def test_colocated_carry_zero_and_default():
+    actor = _refill_policy_stub(trainer_mode="colocate_async", watermark_batches=1)
+    actor._init_refill_policy()
+    assert actor.carry_groups is None
+    actor.config.trainer.v1.colocate_async.carry_groups = 0
+    actor._init_refill_policy()
+    actor._pending_sample = SimpleNamespace(
+        kind=streaming_module._RequestKind.SAMPLE, partition_id="train", batch_size=8
+    )
+    actor.outstanding_group_count = lambda *_: 8
+    assert actor._refill_to_watermark() == 0
+
+
 @pytest.mark.parametrize(("max_outstanding_batches", "expected"), [(4, 32), (2.5, 20), (None, None)])
 def test_outstanding_cap_resolves_to_prompt_groups(max_outstanding_batches, expected):
     actor = _refill_policy_stub(max_outstanding_batches=max_outstanding_batches)
