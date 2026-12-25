@@ -79,6 +79,11 @@ def sort_placement_group_by_node_ip(pgs: list[PlacementGroup]) -> list[Placement
         # all bunles should be on the same node
         node_id = specs["bundles_to_node_id"][0]
         pg_ip[pg.id] = node_ip[node_id]
+    if os.environ.get("VERL_DSV41_TP1") == "1":
+        # Place whole hosts in the launcher order only for a complete one-group-per-host pool.
+        order = os.environ.get("VC_WORKER_HOSTS", "").split(",")
+        if len(order) == len(pgs) == len(set(order)) and set(pg_ip.values()) == set(order):
+            return sorted(pgs, key=lambda pg: order.index(pg_ip[pg.id]))
     return sorted(pgs, key=lambda pg: pg_ip[pg.id])
 
 

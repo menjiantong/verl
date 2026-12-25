@@ -249,6 +249,13 @@ class BucketedWeightSender:
         """Send a weight larger than the bucket size via cuda ipc or share memory."""
         logger.debug(f"Direct sending large weight {name}({weight.shape}, {weight.dtype})")
         # TODO: support fallback to shared memory
+        if os.environ.get("VERL_DSV41_TP1") == "1":
+            if weight.device.type == "cpu":
+                free, _ = get_torch_device().mem_get_info(get_device_id())
+                if weight.nbytes > free // 2:
+                    raise RuntimeError(f"Insufficient IPC staging space for {name}")
+                weight = weight.to(get_device_id())
+            get_torch_device().synchronize()
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {}
         bucket_meta[name] = {

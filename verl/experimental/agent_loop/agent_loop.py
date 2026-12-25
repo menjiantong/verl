@@ -1199,7 +1199,21 @@ class AgentLoopWorker:
                     non_tensor_batch=non_tensor_batch,
                 )
                 selected_reward_loop_worker_handle = random.choice(self.reward_loop_worker_handles)
-                result = await selected_reward_loop_worker_handle.compute_score.remote(data)
+                if os.environ.get("DSV41_CHECKED_OUTPUT") == "1":
+                    from verl.experimental.dsv41_reward_integrity import send_checked
+
+                    hf_cfg = self.model_config.hf_config
+                    text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
+                    result = await send_checked(
+                        selected_reward_loop_worker_handle.compute_score_checked.remote,
+                        data,
+                        int(text_cfg.vocab_size),
+                    )
+                    if not getattr(self, "_checked_reward_seen", False):
+                        self._checked_reward_seen = True
+                        print("DSV41_REWARD_RPC_CHECKED input and score validated", flush=True)
+                else:
+                    result = await selected_reward_loop_worker_handle.compute_score.remote(data)
                 final_output.reward_score = result["reward_score"]
                 final_output.extra_fields["reward_extra_info"] = result["reward_extra_info"]
             final_output.metrics.compute_score = timing["compute_score"]

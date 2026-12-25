@@ -709,6 +709,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
+        if (
+            self.role == "actor_rollout_ref"
+            and os.environ.get("VERL_DSV41_TP1") == "1"
+            and os.environ.get("FSDP_TURBO_ENGRAM_SHARE_MODEL") == "1"
+        ):
+            self.actor.engine.check_shared_engram(self.ref.engine)
+
         # 3. build rollout engine
         if "rollout" in self.role:
             rollout_config: RolloutConfig = omega_conf_to_dataclass(self.config.rollout)
@@ -765,6 +772,31 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
             if weight_quantizer is not None:
                 self.actor.engine.set_rollout_weight_quantizer(weight_quantizer)
+
+        self._tp1_staging = os.environ.get("VERL_DSV41_TP1") == "1" and "actor" in self.role
+        if self._tp1_staging:
+            from verl.utils.dsv41_topology import ExpertPartition
+
+            rollout = self.config.rollout
+            ExpertPartition(self.world_size).check_colocation(
+                rollout.tensor_model_parallel_size, rollout.data_parallel_size, rollout.expert_parallel_size
+            )
+            if "rollout" not in self.role or self.config.actor.strategy != "fsdp_turbo_dsv41":
+                raise ValueError("TP1 staging requires a colocated FSDPTurbo DSV4.1 actor and rollout")
+            training = self.actor.engine.fsdp_turbo_config.distributed
+            if (
+                rollout.name != "vllm"
+                or rollout.checkpoint_engine.backend != "naive"
+                or training.expert_parallel_size != self.world_size
+                or training.fully_shard_parallel_size != self.world_size
+                or training.expert_fully_shard_parallel_size != 1
+                or training.tensor_parallel_size != 1
+                or self.actor.engine.is_param_offload_enabled
+                or os.environ.get("VERL_DSV41_LOCAL_EXPERT_EXPORT") != "1"
+            ):
+                raise ValueError("TP1 staging requires colocated DSV4.1 TP1 with DP=EP=world and local expert export")
+            # Leave space for graph capture before the first policy sync.
+            self.actor.engine.stage_tp1_experts()
 
         # Free cached GPU memory so colocated vLLM processes can see it via cudaMemGetInfo
         aggressive_empty_cache(force_sync=True)
@@ -837,6 +869,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # Resolve mode: "auto" falls back to config, explicit values take precedence
         effective_mode = mode if mode != "auto" else self.config.rollout.checkpoint_engine.backend
+
+        if getattr(self, "_tp1_staging", False):
+            if effective_mode != "naive":
+                raise ValueError("TP1 expert staging requires naive weight sync")
+            # All ranks must reclaim idle host buffers before staging experts.
+            get_torch_device().synchronize()
+            self.actor.engine.release_tp1_host_cache()
+            await asyncio.to_thread(torch.distributed.barrier)
+            self.actor.engine.stage_tp1_experts()
+            await asyncio.to_thread(torch.distributed.barrier)
 
         # 0. send_weights for disaggregated or vLLM-native checkpoint engines
         if effective_mode != "naive":
@@ -911,6 +953,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         )
 
         log_gpu_memory_usage("After update_weights", logger=logger)
+        if getattr(self, "_tp1_staging", False):
+            self.actor.engine.release_tp1_host_cache()
 
         # 3. offload model to cpu
         if self.actor.engine.is_param_offload_enabled:

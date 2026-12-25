@@ -673,6 +673,16 @@ class vLLMHttpServer:
         self.task = asyncio.create_task(asyncio.to_thread(run_headless_wrapper))
         self.task.add_done_callback(on_run_headless_done)
 
+    async def dsv41_generate(self, request: bytes) -> bytes:
+        from verl.workers.rollout.dsv41_checked_generation import serve_checked
+
+        return await serve_checked(self, request)
+
+    async def dsv41_read_reply(self, key: bytes) -> bytes:
+        from verl.workers.rollout.dsv41_checked_generation import cached_reply
+
+        return cached_reply(self, key)
+
     async def generate(
         self,
         prompt_ids: list[int],
@@ -768,6 +778,12 @@ class vLLMHttpServer:
 
         self._preprocess_sampling_params(sampling_params)
         sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_params)
+        if os.environ.get("VERL_DSV41_TP1") == "1" and self._disaggregation_role == "null":
+            from vllm.sampling_params import RequestOutputKind
+
+            # This synchronous path consumes only the final response.
+            if sampling_params.output_kind == RequestOutputKind.CUMULATIVE:
+                sampling_params.output_kind = RequestOutputKind.FINAL_ONLY
         validate_topk_logprob_request(sampling_params)
         budget_warnings = getattr(self, "_topk_budget_warnings", set())
         warn_topk_logprob_budget(sampling_params, budget_warnings)
@@ -965,6 +981,20 @@ class vLLMHttpServer:
         """Pin a session to one DP engine for prefix-cache reuse; hash-based, so it ignores engine load."""
         dp_size = self.config.data_parallel_size
         if session_id is None or dp_size <= 1:
+            return None
+        if (
+            os.getenv("DSV41_NATIVE_DP_BALANCE") == "1"
+            and self._disaggregation_role == "null"
+            and not self.config.enable_prefix_caching
+            and not self.config.multi_turn.enable
+            and not self.config.full_determinism
+            and self.config.agent.default_agent_loop == "single_turn_agent"
+        ):
+            # This rollout has no shared prefix or second turn. Let the DP
+            # coordinator choose using its exact local unfinished counts.
+            if not getattr(self, "_dsv41_logged_dp_balance", False):
+                print(f"DSV41_NATIVE_DP_BALANCE enabled engines={dp_size}", flush=True)
+                self._dsv41_logged_dp_balance = True
             return None
         return zlib.crc32(str(session_id).encode()) % dp_size
 
@@ -1679,6 +1709,8 @@ class vLLMHttpServer:
         if mtp_rollout_enabled or sparse_update:
             return 1
         if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
+            if os.environ.get("VERL_DSV41_TP1") == "1":
+                raise RuntimeError("TP1 needs vLLM >=0.30 with level-2 sleep. Check the source build version.")
             return 1
         if self.lora_as_adapter:
             return 2 if self.model_config.lora.get("resync_base", False) else 1
@@ -1765,6 +1797,41 @@ class vLLMReplica(RolloutReplica):
         # create server actor in each node with node affinity and cuda visible devices
         nnodes, gpus_per_replica_node = self.nnodes, self.gpus_per_replica_node
         env_vars = self._get_server_env_vars(worker_node_ids[::gpus_per_replica_node])
+        if os.environ.get("VERL_DSV41_TP1") == "1" and not (self.is_reward_model or self.is_teacher_model):
+            env_vars.update(
+                VERL_DSV41_TP1="1",
+                VLLM_ASCEND_DSV41_TP1="1",
+                # Limit deferred Gloo CPU connections to these inference servers and children.
+                TORCH_GLOO_LAZY_INIT="1",
+                HCCL_BUFFSIZE=os.getenv("VERL_DSV41_ROLLOUT_HCCL_BUFFSIZE", "1792"),
+                VLLM_ASCEND_CLIPPED_SWIGLU_FUSED=os.getenv("VLLM_ASCEND_CLIPPED_SWIGLU_FUSED", "1"),
+                VLLM_ASCEND_ENABLE_FLASHCOMM1=os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0"),
+            )
+            if os.environ.get("DSV41_CHECKED_OUTPUT") == "1":
+                # Follow Ray placement, which can differ from launcher host order.
+                live_ips = {n["NodeID"]: n["NodeManagerAddress"] for n in ray.nodes() if n["Alive"]}
+                hosts = []
+                for start in range(0, self.world_size, gpus_per_replica_node):
+                    group = set(worker_node_ids[start : start + gpus_per_replica_node])
+                    if len(group) != 1:
+                        raise RuntimeError("TP1 rollout group spans multiple hosts")
+                    hosts.append(live_ips[group.pop()])
+                if (
+                    len(hosts) != 8
+                    or len(set(hosts)) != 8
+                    or self.world_size != 128
+                    or self.config.data_parallel_size != 128
+                ):
+                    raise RuntimeError(f"Expected eight TP1 DP128 rollout hosts, got {hosts}")
+                env_vars.update(
+                    DSV41_CHECKED_OUTPUT="1",
+                    DSV41_CHECKED_ADD="1",
+                    DSV41_CHECKED_UTILITY=os.environ.get("DSV41_CHECKED_UTILITY", "0"),
+                    DSV41_OUTPUT_HOSTS=" ".join(hosts),
+                    DSV41_OUTPUT_DP=str(self.config.data_parallel_size),
+                    TP1_ATTEMPT=os.environ["TP1_ATTEMPT"],
+                    VERL_DSV41_TP1_AUDIT_DIR=os.path.join(os.environ["TP1_ATTEMPT"], "transport"),
+                )
         placement_group = None
         vllm_ek = (self.config.get("engine_kwargs", {}) or {}).get("vllm", {}) or {}
         checkpoint_backend = getattr(getattr(self.config, "checkpoint_engine", None), "backend", None)

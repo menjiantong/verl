@@ -766,6 +766,7 @@ class StreamingDataloaderAsync(StreamingDataloader):
 
     _persist_prompt_fields = True
     _coordinator_exit_delay_s: float = 0.05
+    carry_groups: int | None = None
 
     def _init_replay_state(self, **kwargs) -> None:
         super()._init_replay_state(**kwargs)
@@ -801,6 +802,14 @@ class StreamingDataloaderAsync(StreamingDataloader):
                 f"which is fewer than one prompt group (rollout.n={self.default_rollout_n}); increase it for "
                 f"train_batch_size={train_batch_size}"
             )
+
+        self.carry_groups = mode_cfg.get("carry_groups") if self.trainer_mode == "colocate_async" else None
+        if self.carry_groups is not None and (
+            isinstance(self.carry_groups, bool)
+            or not isinstance(self.carry_groups, int)
+            or not 0 <= self.carry_groups <= self.watermark_sessions // self.default_rollout_n
+        ):
+            raise ValueError("carry_groups must be a nonnegative integer within the prompt watermark")
 
         # Only separate_async runs rollout concurrently with training and needs an outstanding-group cap.
         if self.trainer_mode != "separate_async":
@@ -1145,14 +1154,42 @@ class StreamingDataloaderAsync(StreamingDataloader):
         if skip is not None and skip.is_enabled() and skip.is_async_replay_step(self.global_steps):
             return 0
 
-        free_slots = max(0, self.watermark_sessions - self.unfinished_session_count("train", self.default_rollout_n))
-        num_prompts = free_slots // self.default_rollout_n
+        # In colocated runs all unfinished completions lose KV at the next
+        # weight update. Bound surplus *groups*, including completed ones.
+        if self.carry_groups is not None:
+            request = self._pending_sample
+            if (
+                request is None
+                or request.partition_id != "train"
+                or request.kind not in (_RequestKind.SAMPLE, _RequestKind.WAIT)
+            ):
+                return 0
+            target = request.batch_size if request.kind is _RequestKind.SAMPLE else request.target_count
+            before = self.outstanding_group_count("train")
+            if before >= target + self.carry_groups:
+                return 0
+        live = self.unfinished_session_count("train", self.default_rollout_n)
+        num_prompts = max(0, self.watermark_sessions - live) // self.default_rollout_n
+        if self.carry_groups is not None:
+            need = target - before
+            if need > 0:
+                num_prompts = min(num_prompts, need)
+            else:
+                # A single backfill wave fits once enough live slots are free.
+                surplus = target + self.carry_groups - before
+                num_prompts = surplus if num_prompts >= surplus else 0
         if self.max_outstanding_groups is not None:
             num_prompts = min(num_prompts, max(0, self.max_outstanding_groups - self.outstanding_group_count("train")))
         if num_prompts <= 0:
             return 0
         try:
             submitted = self._refill_exact(num_prompts)
+            if self.carry_groups is not None:
+                print(
+                    f"DSV41_LIMITED_DISPATCH step={self.global_steps} target={target} "
+                    f"before={before} submitted={submitted} live={live} carry={self.carry_groups}",
+                    flush=True,
+                )
         except DataLoaderExhausted:
             self._wakeup.set()
             return 0

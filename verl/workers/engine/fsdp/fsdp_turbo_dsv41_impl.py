@@ -42,12 +42,14 @@ import sys
 from dataclasses import asdict
 
 import torch
+import torch.distributed as dist
 
-from verl.utils.distributed.device import get_device_id
+from verl.utils.distributed.device import get_device_id, get_torch_device
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.nested_padding import pad_nested_to_multiple, trim_nested_to_offsets
 
 from ..base import EngineRegistry
+from .dsv41_execution import bind_training_thread, cache_ref_experts
 from .dsv41_tnd_batch import pack_tnd_vision_inputs
 from .fsdp_turbo_impl import FSDPTurboEngineWithLMHead
 
@@ -242,6 +244,11 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
                 cp_plan = distributed["cp_plan"] = {}
             cp_plan["gather_output"] = True
 
+        if os.getenv("VERL_DSV41_TP1") == "1" and not self.engine_config.forward_only:
+            from .dsv41_expert_staging import resolve_actor_dtype
+
+            # This adapter materializes from turbo.model, not the generic HF model builder.
+            resolve_actor_dtype(turbo_config["model"], self.engine_config.model_dtype)
         super()._init_turbo_config()
 
         # The base engine would reuse verl's Ulysses slicing over the CP group.
@@ -251,11 +258,38 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         self.ulysses_parallel_group = None
         self.use_ulysses_sp = False
 
+    def check_shared_engram(self, reference_engine) -> None:
+        """Verify that the actor and reference share the same frozen host tables."""
+        from .dsv41_expert_staging import check_shared_tables
+
+        check_shared_tables(self.module, reference_engine.module)
+
+    def stage_tp1_experts(self) -> None:
+        """Make room for rollout once per training-to-inference transition."""
+        from .dsv41_expert_staging import stage_for_rollout
+
+        if getattr(self, "_staged_experts", None) is None:
+            stage_for_rollout(self)
+
+    @staticmethod
+    def release_tp1_host_cache() -> None:
+        """Return idle host buffers at a weight-transfer boundary."""
+        from .dsv41_expert_staging import release_host_cache
+
+        release_host_cache()
+
     def _model_path(self) -> str:
         """Checkpoint directory handed to FSDP-Turbo's builder and loader."""
         return self.fsdp_turbo_config.model.model_name_or_path or self.model_config.local_path
 
     def _build_module(self):
+        bind_training_thread()
+        if os.getenv("VERL_DSV41_TP1") == "1" and os.getenv("VERL_DSV41_GC_RUN_DIR"):
+            from .dsv41_gc_device import bind_ray_gc_device
+
+            bind_ray_gc_device(
+                get_device_id(), dist.get_rank(), os.environ["VERL_DSV41_GC_RUN_DIR"], get_torch_device()
+            )
         # Rollout initialization can re-prepend the vllm vendor path; re-assert
         # the training-side operator selection right before the model is built.
         _disable_vllm_custom_opp_vendor()
@@ -307,6 +341,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         )
 
     def _build_fsdp_module(self, module):
+        bind_training_thread()
         from fsdp_turbo.distributed.fully_shard_parallel.fully_shard_parallel import (
             _move_unmanaged_ignored_modules,
             get_ignored_modules,
@@ -375,9 +410,71 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         if ignored_modules:
             _move_unmanaged_ignored_modules(module, ignored_modules, torch.accelerator.current_accelerator())
 
+        if os.getenv("VERL_DSV41_TP1") == "1" and not self.engine_config.forward_only:
+            from .dsv41_expert_staging import check_precision
+
+            count = check_precision(module, self.fsdp_turbo_config, self.engine_config.model_dtype)
+            if torch.distributed.get_rank() == 0:
+                logger.warning(
+                    "DSV4.1 precision checked %d trainable tensors, master=%s compute=bf16 reduction=fp32",
+                    count,
+                    self.fsdp_turbo_config.model.torch_dtype,
+                )
         return module
 
+    def _require_checkpoint_order(self):
+        if getattr(self, "_ep_placement_active", False):
+            raise RuntimeError("Expert placement has not been restored")
+
+    def forward_backward_batch(self, data, loss_function, forward_only=False):
+        self._require_checkpoint_order()
+        path = os.environ.get("VERL_DSV41_EP_LAYOUT")
+        if not path or self.engine_config.forward_only:
+            return super().forward_backward_batch(data, loss_function, forward_only=forward_only)
+        if os.environ.get("VERL_DSV41_TP1") != "1":
+            raise ValueError("Temporary EP placement requires DSV4.1 TP1")
+        from .dsv41_placement import placed_experts
+
+        with placed_experts(self, path, forward_only):
+            return super().forward_backward_batch(data, loss_function, forward_only=forward_only)
+
+    def optimizer_step(self):
+        self._require_checkpoint_order()
+        if os.getenv("VERL_DSV41_TP1") == "1" and not getattr(self, "_checked_tp1_grads", False):
+            from .dsv41_expert_staging import check_precision
+
+            count = check_precision(
+                self.module, self.fsdp_turbo_config, self.engine_config.model_dtype, check_grads=True
+            )
+            self._checked_tp1_grads = True
+            if torch.distributed.get_rank() == 0:
+                logger.warning("DSV4.1 precision checked %d gradients before optimizer", count)
+        return super().optimizer_step()
+
+    def _restore_experts(self):
+        self._require_checkpoint_order()
+        if getattr(self, "_staged_experts", None) is not None:
+            from .dsv41_expert_staging import restore_before_compute
+
+            restore_before_compute(self)
+
+    def train_mode(self, **kwargs):
+        bind_training_thread()
+        self._restore_experts()
+        return super().train_mode(**kwargs)
+
+    def infer_batch(self, data, loss_function=None):
+        bind_training_thread()
+        if os.getenv("VERL_DSV41_TP1") == "1" and self.engine_config.forward_only and self.engine_config.offload_policy:
+            count = int(os.getenv("VERL_DSV41_REF_CACHE_LAYERS", "0"))
+            if count:
+                with cache_ref_experts(self.module, count):
+                    return super().infer_batch(data, loss_function)
+        return super().infer_batch(data, loss_function)
+
     def eval_mode(self, **kwargs):
+        bind_training_thread()
+        self._restore_experts()
         inner = super().eval_mode(**kwargs)
         if self._is_cp_enabled():
             return _KeepTrainFlagEvalCtx(inner, self.module)
@@ -489,15 +586,26 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
 
         from .utils.fsdp_utils import split_fused_expert_tensor
 
+        self._require_checkpoint_order()
         if _is_host_engram_param(name, param):
             return
 
+        staged = getattr(self, "_staged_experts", None) is not None
+        if staged and not name.endswith(_FUSED_EXPERT_SUFFIXES):
+            from .dsv41_expert_staging import rollout_copy
+
+            # Cast the local dense shard before all-gather, without changing optimizer storage.
+            param = rollout_copy(param, get_device_id())
         if not name.endswith(_FUSED_EXPERT_SUFFIXES) or not isinstance(param, DTensor) or param.dim() != 3:
+            if staged and name.endswith(_FUSED_EXPERT_SUFFIXES):
+                raise RuntimeError(f"Expected a sharded expert DTensor for {name}")
             yield from super()._export_param(name, param)
             return
 
         local = param.to_local()
         if local.shape[0] <= 0 or param.shape[0] % local.shape[0] or local.shape[0] == param.shape[0]:
+            if staged:
+                raise RuntimeError(f"Not a local expert shard for {name}")
             yield from super()._export_param(name, param)
             return
 
@@ -517,6 +625,7 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
         to the device rank by rank and streamed to the rollout, which already
         loads them from the checkpoint once.
         """
+        self._require_checkpoint_order()
         return {
             name: tensor
             for name, tensor in super()._exportable_state_dict().items()
@@ -541,6 +650,8 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             dim for dim, placement in enumerate(param.placements) if isinstance(placement, Shard) and placement.dim == 0
         ]
         if len(shard_dims) != 1 or local.shape[0] * param.device_mesh.size(shard_dims[0]) != param.shape[0]:
+            if getattr(self, "_staged_experts", None) is not None:
+                raise RuntimeError(f"TP1 staging requires a single expert shard dimension at {name}")
             for first_expert_id, materialized in _iter_expert_blocks(param):
                 yield from split_fused_expert_tensor(
                     name, materialized, first_expert_id=first_expert_id, dsv41_layout=True
@@ -548,6 +659,22 @@ class FSDPTurboDSV41EngineWithLMHead(FSDPTurboEngineWithLMHead):
             return
 
         first_expert_id = param.device_mesh.get_coordinate()[shard_dims[0]] * local.shape[0]
+        if getattr(self, "_staged_experts", None) is not None:
+            from verl.utils.dsv41_topology import ExpertPartition
+
+            from .dsv41_expert_staging import rollout_copy
+
+            partition = ExpertPartition(torch.distributed.get_world_size())
+            if (
+                local.device.type != "cpu"
+                or local.shape[0] != partition.local
+                or param.shape[0] != partition.experts
+                or partition.first(torch.distributed.get_rank()) != first_expert_id
+                or local.dtype != self.fsdp_turbo_config.model.torch_dtype
+            ):
+                raise RuntimeError(f"Unexpected staged TP1 shard for {name}")
+            yield f"{name}.ep{first_expert_id}", rollout_copy(local, get_device_id()).contiguous()
+            return
         materialized = local.to(get_device_id(), non_blocking=True)
         yield from split_fused_expert_tensor(name, materialized, first_expert_id=first_expert_id, dsv41_layout=True)
 
